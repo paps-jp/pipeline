@@ -142,8 +142,8 @@ class FakeDb:
     def q(self, db, sql, params=()):
         if sql.startswith("SELECT identity_key, alias, version"):
             return [(k, a, *v) for (k, a), v in self.scan.items()]
-        if sql.startswith("SELECT id, url FROM crawl"):
-            return [(c, self.urls.get(c, f"https://ex.test/p/{c}")) for c in params]
+        if sql.startswith("SELECT id, url, site FROM crawl"):
+            return [(c, self.urls.get(c, f"https://ex.test/p/{c}"), "ex") for c in params]
         if sql.startswith("SELECT term_id FROM kw_term"):
             t = self.kw_term.get(params[0])
             return [(t,)] if t else []
@@ -160,7 +160,8 @@ class FakeDb:
 
     def exec_many(self, db, sql, rows):
         assert "INSERT INTO identity_text_page" in sql
-        for k, cid, a, s, fld, longer, src in rows:
+        for k, cid, a, s, fld, longer, sitewide, src in rows:
+            assert sitewide == 0
             old = self.pages.get((k, cid, a))
             if old is None or s > old[0]:
                 self.pages[(k, cid, a)] = (s, fld, src)

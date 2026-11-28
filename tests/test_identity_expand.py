@@ -513,17 +513,21 @@ def test_scan_text_hits_reads_titles_only_records_strength_and_rescans_once(m, m
     assert scan and scan[0][1][:2] == [0, 1000]       # 走査し直し: 0 から
     assert "url LIKE" not in scan[0][0]
     K = "k" * 32
-    assert written == [(K, 7, "ハナコ", 2, "title", "", "scan"), (K, 8, "ハナコ", 1, "title", "佐藤はなこ", "scan"),
-                       (K, 9, "ハナコ", 0, "title", "", "scan")]
+    assert written == [(K, 7, "ハナコ", 2, "title", "", 0, "scan"), (K, 8, "ハナコ", 1, "title", "佐藤はなこ", 0, "scan"),
+                       (K, 9, "ハナコ", 0, "title", "", 0, "scan")]
     assert st["hits"] == 3 and st["removed"] == 1 and deleted[0] == (K, "消した語")
     assert json.loads(cursor["textscan"])["sig"] == m._alias_sig(aliases)
 
 
 def test_upsert_text_page_keeps_the_stronger_row(m):
-    """同じページ・同じ語は強いほうを残す。field 等は strength を上げる前に書く (MariaDB は左から評価する)。"""
+    """同じページ・同じ語は強いほうを残す (強さが同じなら上の欄に出たほう)。field 等は strength を上げる前に、
+    field を書くのは longer / src / sitewide のあと (MariaDB は左から評価し、後の式は書き換えた後の値を見る)。"""
     sql = m.UPSERT_TEXT_PAGE
-    assert sql.index("field    = IF(VALUES(strength) > strength") < sql.index("strength = GREATEST(")
-    assert sql.index("src      = IF(") < sql.index("strength = GREATEST(")
+    better = "IF((VALUES(strength) > strength OR (VALUES(strength) = strength AND field NOT IN"
+    for col in ("longer  ", "src     ", "sitewide", "field   "):
+        assert f"{col} = {better}" in sql, col
+    pos = [sql.index(f"{c} = IF(") for c in ("longer  ", "src     ", "sitewide", "field   ")]
+    assert pos == sorted(pos) and pos[-1] < sql.index("strength = GREATEST(")
 
 
 def test_decide_with_text(m):
@@ -596,7 +600,7 @@ def test_consume_page_candidates_records_pages_and_images_then_deletes(m, monkey
     import json
     K = "k" * 32
     imgs = [{"u": "https://cdn/a.jpg", "alt": "ハナコ", "main": 1}, {"u": "https://cdn/b.jpg", "alt": "", "main": 0}]
-    rows = [(1, 500, "https://ex.test/v/1", "佐藤ハナコ と共演", None, None, None, "本文", json.dumps(imgs))]
+    rows = [(1, 500, "https://ex.test/v/1", "佐藤ハナコ と共演", None, None, None, "本文", json.dumps(imgs), "ex")]
     calls = {"q": 0}
     written, deleted = {}, []
 
@@ -618,7 +622,7 @@ def test_consume_page_candidates_records_pages_and_images_then_deletes(m, monkey
     state = {"page_cand_budget_s": 5, "page_cand_batch": 10}
     st = m.consume_page_candidates(state, None, {K: m.prepare_aliases(["ハナコ"])}, idents,
                                    deadline=__import__("time").time() + 5)
-    assert written["identity_text_page"] == [(K, 500, "ハナコ", m.WEAK, "title", "佐藤はなこ", "ingest")]
+    assert written["identity_text_page"] == [(K, 500, "ハナコ", m.WEAK, "title", "佐藤はなこ", 0, "ingest")]
     img = sorted(written["identity_text_image"], key=lambda r: r[3])
     assert [(r[1], r[3], r[4]) for r in img] == [(hashlib.sha256(b"https://cdn/b.jpg").digest(), m.WEAK, 0),
                                                  (hashlib.sha256(b"https://cdn/a.jpg").digest(), m.STRONG, 1)]
@@ -631,7 +635,7 @@ def test_consume_page_candidates_skips_search_pages(m, monkeypatch):
     import json
     K = "k" * 32
     rows = [(1, 500, "https://ex.test/?word=ハナコ", "ハナコ", None, None, None, None,
-             json.dumps([{"u": "https://cdn/a.jpg", "alt": "ハナコ"}]))]
+             json.dumps([{"u": "https://cdn/a.jpg", "alt": "ハナコ"}]), "ex")]
     calls = {"q": 0}
     written = {}
 
