@@ -280,7 +280,7 @@ def test_page_kw_write_writes_sorted_terms_and_page_images(im, tmp_path):
 def test_page_kw_write_skips_when_the_disk_is_full(im, tmp_path, monkeypatch):
     from collections import Counter
     st = _kw_state(im, tmp_path, page_kw_disk_max_pct=50)
-    monkeypatch.setattr(im, "_kw_disk_full", lambda state: True)
+    monkeypatch.setattr(im._pts, "kw_disk_full", lambda state: True)   # 書きこみは page_text_store にある
     s = Counter()
     if not _has("pyarrow"):
         pytest.skip("pyarrow が無い")
