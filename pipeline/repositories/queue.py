@@ -53,6 +53,18 @@ def _is_deadlock(exc: BaseException) -> bool:
 # まで止める (2026-10-23 face_person_link_queue, 30万行全部 claimed で全段停止)。
 _CLAIM_SELECT_MAX_S = 5.0
 
+# claim (MariaDB) が期限切れ claimed を拾う段は「pending で limit 件埋まらなかったとき」だけ
+# 走る。 backlog が続くと永久に届かず、 止まった worker が抱えたまま死んだ batch が何時間も
+# 戻らない (2026-12-01 face_person_link_queue: ai-gpu9 の pipeline-agent 停止で 40 件が
+# 2.5 時間 claimed のまま。 lease は 15 秒)。 そこで「lease を大きく過ぎた」claimed だけを
+# 毎回少数、 pending より先に拾う。
+# 閾値を lease そのものにしないこと: lease の延長は無く (worker は lease を task の締め切りに
+# 使うだけ)、 batch 20 件・lease 15 秒の face-person-link では生きている worker の batch も
+# lease を越える。 lease で奪うと二重処理になる。
+_STALE_FIRST_MAX = 5
+_STALE_FIRST_MIN_S = 600
+_STALE_FIRST_LEASE_FACTOR = 10
+
 
 def _is_statement_timeout(exc: BaseException) -> bool:
     """MariaDB の max_statement_time 超過 (ER_STATEMENT_TIMEOUT=1969) を判定。"""
@@ -282,6 +294,10 @@ class QueueRepository:
         lease_cutoff = (
             datetime.now(timezone.utc) - timedelta(seconds=max(1, lease_secs))
         ).isoformat(timespec="microseconds")
+        stale_cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=max(
+                int(lease_secs) * _STALE_FIRST_LEASE_FACTOR, _STALE_FIRST_MIN_S))
+        ).isoformat(timespec="microseconds")
 
         # MariaDB (secondary) backend は 2 段 SELECT ... FOR UPDATE SKIP LOCKED で claim する。
         # SKIP LOCKED は「行ロック」の奪い合いは避けるが、 既定 REPEATABLE READ では範囲スキャン
@@ -310,21 +326,11 @@ class QueueRepository:
                         # 期限切れclaimed を拾う 2 段構えにする。
                         lim = int(limit)
                         guard = f"SET STATEMENT max_statement_time={_CLAIM_SELECT_MAX_S} FOR"
-                        sel = conn.execute(
-                            f"""
-                            {guard}
-                            SELECT pk FROM {queue_table}
-                            WHERE state='pending'
-                            ORDER BY enqueued_at, pk
-                            LIMIT :lim
-                            FOR UPDATE SKIP LOCKED
-                            """,
-                            {"lim": lim},
-                        )
-                        pks = [r["pk"] for r in sel.fetchall()]
-                        if len(pks) < lim:
-                            remaining = lim - len(pks)
-                            sel2 = conn.execute(
+                        # ① lease を大きく過ぎた claimed (= 止まった worker の置き去り) を少数先に。
+                        # 遅くても claim 全体は止めない (pending の段へ進む)。
+                        pks: list = []
+                        try:
+                            sel0 = conn.execute(
                                 f"""
                                 {guard}
                                 SELECT pk FROM {queue_table}
@@ -333,7 +339,53 @@ class QueueRepository:
                                 LIMIT :lim
                                 FOR UPDATE SKIP LOCKED
                                 """,
-                                {"cutoff": lease_cutoff, "lim": remaining},
+                                {"cutoff": stale_cutoff, "lim": min(lim, _STALE_FIRST_MAX)},
+                            )
+                            pks = [r["pk"] for r in sel0.fetchall()]
+                        except Exception as e:
+                            if not _is_statement_timeout(e):
+                                raise
+                            log.warning(
+                                "stale-claim pick on %s exceeded %.0fs — skipped this round",
+                                queue_table, _CLAIM_SELECT_MAX_S,
+                            )
+                        if pks:
+                            log.info("claim on %s: re-claiming %d long-expired claimed rows",
+                                     queue_table, len(pks))
+                        # ② pending を残りの枠だけ
+                        if lim - len(pks) > 0:
+                            sel = conn.execute(
+                                f"""
+                                {guard}
+                                SELECT pk FROM {queue_table}
+                                WHERE state='pending'
+                                ORDER BY enqueued_at, pk
+                                LIMIT :lim
+                                FOR UPDATE SKIP LOCKED
+                                """,
+                                {"lim": lim - len(pks)},
+                            )
+                            pks += [r["pk"] for r in sel.fetchall()]
+                        # ③ まだ埋まらなければ lease 切れの claimed。 ① で拾った行は自分のロック
+                        # なので SKIP LOCKED では飛ばされない → 明示的に除く
+                        if len(pks) < lim:
+                            remaining = lim - len(pks)
+                            excl = ""
+                            ex_params: dict[str, Any] = {}
+                            if pks:
+                                excl = " AND pk NOT IN (" + ", ".join(
+                                    f":x{i}" for i in range(len(pks))) + ")"
+                                ex_params = {f"x{i}": pk for i, pk in enumerate(pks)}
+                            sel2 = conn.execute(
+                                f"""
+                                {guard}
+                                SELECT pk FROM {queue_table}
+                                WHERE state='claimed' AND claimed_at < :cutoff{excl}
+                                ORDER BY claimed_at
+                                LIMIT :lim
+                                FOR UPDATE SKIP LOCKED
+                                """,
+                                {"cutoff": lease_cutoff, "lim": remaining, **ex_params},
                             )
                             pks += [r["pk"] for r in sel2.fetchall()]
                         if not pks:
