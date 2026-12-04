@@ -62,6 +62,54 @@ def test_query_ngrams_matches_image_pull(m, pt, term):
     assert m.query_ngrams(term) == pt.query_ngrams(term)
 
 
+_LOOKUP_TERMS = ["山田花子", "やまだ はなこ", "ヤマダハナコ", "Yui Hatano", "yuihatano", "PPPD-173", "山田Hanako", "김민지",
+                 "ｱｲｳｴｵ", "メイ", "あい!うえお", "x花y", "花子・テスト"]
+
+
+@pytest.mark.parametrize("term", _LOOKUP_TERMS)
+def test_lookup_ngrams_is_the_3_windows_of_query_ngrams(m, term):
+    full, small = m.query_ngrams(term), m.lookup_ngrams(term)
+    assert small and small <= full
+    tri = {g for g in full if g >= m._NG_TRI_BASE}
+    assert tri <= small                                          # 3 文字の窓と英数字の語は全部残る
+    assert {g for g in full if g < 0} <= small
+
+
+def test_lookup_ngrams_keeps_2_windows_only_for_2_char_runs(m):
+    assert m.lookup_ngrams("メイ") == m.query_ngrams("メイ")
+    assert len(m.lookup_ngrams("山田花子")) == 2 and all(g >= m._NG_TRI_BASE for g in m.lookup_ngrams("山田花子"))
+
+
+@needs_duck
+def test_lookup_ngrams_finds_the_same_pages_and_fields_as_query_ngrams(m, pt, tmp_path):
+    """書く側 (extract_ngrams) で作ったページで、3 文字の窓だけで引いてもページも欄も同じ (設計 §7.15.5 の 1)。"""
+    import random
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    rnd = random.Random(20261204)
+    alphabet = "山田花子やまだはなこヤマダメイ김민지ab12 ・!\n"
+    rows = []
+    for cid in range(1, 1201):
+        fields = {f: "".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 20))) for f in m._KW_FIELDS}
+        if cid % 3 == 0:
+            f = rnd.choice(m._KW_FIELDS)
+            fields[f] += rnd.choice(_LOOKUP_TERMS)
+        rows += [(g, cid, fi) for g, fi, _n in pt.extract_ngrams(fields)]
+    rows.sort()
+    path = tmp_path / "grams.parquet"
+    pq.write_table(pa.table({"gram": pa.array([r[0] for r in rows], pa.int64()),
+                             "crawl_id": pa.array([r[1] for r in rows], pa.int64()),
+                             "field": pa.array([r[2] for r in rows], pa.uint8())}), str(path))
+    con = duckdb.connect()
+    hits = 0
+    for term in _LOOKUP_TERMS:
+        a = m.ng_pages(con, [str(path)], m.query_ngrams(term))
+        assert m.ng_pages(con, [str(path)], m.lookup_ngrams(term)) == a, term
+        hits += len(a)
+    assert hits > 100
+
+
 def test_ng_units_reads_merged_days_and_hourly_and_tick_files(m, tmp_path):
     ng = tmp_path / "ng-v2"
     for f in ("day=2026-11-23/merged/grams-0000.parquet", "day=2026-11-23/merged/.plan.json",
