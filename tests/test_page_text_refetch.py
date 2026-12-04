@@ -456,14 +456,16 @@ def test_bundle_init_needs_an_endpoint_and_keys(rm, store, monkeypatch):
             return "client"
 
         class PageBundleWriter:
-            def __init__(self, client, bucket, prefix, limit, queue_max):
-                made["writer"] = (client, bucket, prefix, limit, queue_max)
+            def __init__(self, client, bucket, prefix, limit, queue_max, gzip_lines=False):
+                made["writer"] = (client, bucket, prefix, limit, queue_max, gzip_lines)
     st = {"store": FakeStore()}
     env = {"PAGE_BUNDLE_ENDPOINT": "http://pinion.test:9000", "PAGE_BUNDLE_ACCESS_KEY": "a", "PAGE_BUNDLE_SECRET_KEY": "s"}
     rm.bundle_init(st, {"page_bundle_mode": 1, "page_bundle_max_mb": 16}, env)
     assert st["page_bundle_mode"] == 1 and st["pb_writer"] is not None and st["page_bundle_time"] == "crawl"
     assert made["client"] == ("http://pinion.test:9000", "us-east-1", 30.0)
-    assert made["writer"] == ("client", "pages", "pages/", 16 << 20, 8)
+    assert made["writer"] == ("client", "pages", "pages/", 16 << 20, 8, False)   # gzip は既定でしない
+    rm.bundle_init({"store": FakeStore()}, {"page_bundle_mode": 1, "page_bundle_gzip": 1}, env)
+    assert made["writer"][-1] is True
     st0 = {"store": FakeStore()}
     rm.bundle_init(st0, {}, env)                          # 既定は止めておく
     assert st0["page_bundle_mode"] == 0 and st0["pb_writer"] is None
