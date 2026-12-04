@@ -889,6 +889,130 @@ def _gc_runner_alerts() -> list[dict[str, Any]]:
         return list(_gc_runner_health["alerts"])
 
 
+# ── バックアップの成否 ──────────────────────────────────────────────────────
+# 2026-12-05: MariaDB の増分が 12-01〜12-03 に 3 回続けて失敗したが、 journal に残るだけで
+# 誰にも見えず、 たまたま見つけた (Zabbix には送り先が無い)。 各バックアップ unit の
+# ExecStopPost (backup-stamp) が成否と時刻を残し、 nas の backup-status-collect が 10 分おきに
+# /var/lib/pipeline/backup-status.json へ集める。 ここはそれを読んで判定するだけ
+# (ローカルの小さいファイルなので thread は使わず、 TTL の間は前の結果を返す)。
+# ファイルが無ければ未配備として何も出さない。
+_BACKUP_STATUS_PATH_DEFAULT = "/var/lib/pipeline/backup-status.json"
+_BACKUP_STATUS_TTL_S = 60.0
+_BACKUP_COLLECT_STALE_S = 3600   # 集める役は 10 分おき → 1 時間更新が無ければ warn
+# (表示名, unit 群 (どれかの成功で足りる), 成功が無くてよい上限 h)
+# MariaDB: 増分は月〜土 04:00、 全体は日 04:00 (3 時間前後) なので、 土の増分 → 日の全体の
+# 間が最長 約 26 時間。 余裕を見て 30 時間。 全体は週 1 回なので 8 日 + 6 時間。
+# faiss / キーワード索引 / hotline は毎日 → 26 時間。
+_BACKUP_RULES: tuple[tuple[str, tuple[str, ...], float], ...] = (
+    ("mariadb", ("backup-mariadb-inc", "backup-mariadb-full"), 30.0),
+    ("mariadb-full", ("backup-mariadb-full",), 8 * 24 + 6.0),
+    ("faiss", ("backup-faiss",), 26.0),
+    ("page-keywords", ("backup-page-keywords",), 26.0),
+    ("hotline", ("hotline-backup-pull",), 26.0),
+)
+_backup_cache: dict[str, Any] = {"ts": 0.0, "alerts": []}
+_backup_lock = threading.Lock()
+_JST = _dt.timezone(_dt.timedelta(hours=9))
+
+
+def _jst(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts, tz=_JST).strftime("%m-%d %H:%M JST")
+
+
+def _backup_judge(doc: dict[str, Any] | None, now: float,
+                  rules: tuple[tuple[str, tuple[str, ...], float], ...] = _BACKUP_RULES,
+                  ) -> list[dict[str, Any]]:
+    """backup-status.json を赤い枠の行にする (純関数)。
+
+    - 前回の実行が失敗した unit は crit (次に成功するまで出し続ける)
+    - 規則ごとに、 最後の成功が上限時間より古ければ crit。 その規則の unit が失敗で
+      既に出ていれば重ねない。 成功の記録が 1 つも無ければ warn
+    - ホストが読めなければ warn (そのホストの unit は判定しない)
+    - 集める役が止まっていれば warn
+    """
+    if not doc:
+        return []
+    alerts: list[dict[str, Any]] = []
+    gen = doc.get("generated_at")
+    if not isinstance(gen, (int, float)) or now - gen >= _BACKUP_COLLECT_STALE_S:
+        age = f"{(now - gen) / 60:.0f} 分" if isinstance(gen, (int, float)) else "不明"
+        alerts.append({"name": "backup-status", "kind": "backup", "endpoint": "nas",
+                       "severity": "warn",
+                       "error": f"成否を集める役 (backup-status-collect) が {age} 止まっている"})
+
+    units: dict[str, tuple[str, dict[str, Any]]] = {}
+    unreadable: set[str] = set()
+    for host, h in (doc.get("hosts") or {}).items():
+        if not h.get("ok", False):
+            unreadable.add(host)
+            alerts.append({"name": f"backup-status:{host}", "kind": "backup", "endpoint": host,
+                           "severity": "warn",
+                           "error": f"成否が読めない: {str(h.get('error') or '')[:160]}"})
+            continue
+        for name, u in (h.get("units") or {}).items():
+            units[name] = (host, u or {})
+
+    failed: set[str] = set()
+    for name, (host, u) in sorted(units.items()):
+        result = u.get("result")
+        if result and result != "success":
+            failed.add(name)
+            run_at = u.get("run_at")
+            when = _jst(run_at) if isinstance(run_at, (int, float)) else "時刻不明"
+            ok_at = u.get("ok_at")
+            last_ok = (f" — 最後の成功 {_jst(ok_at)}" if isinstance(ok_at, (int, float))
+                       else " — 成功の記録なし")
+            alerts.append({"name": name, "kind": "backup", "endpoint": host, "severity": "crit",
+                           "error": f"失敗 ({result}, status {u.get('exit')}) {when}{last_ok}"})
+
+    for label, names, max_h in rules:
+        present = [n for n in names if n in units]
+        if not present:
+            # どのホストにも記録が無い。 そのホストが読めないなら上で warn 済み。
+            if not unreadable:
+                alerts.append({"name": label, "kind": "backup", "severity": "warn",
+                               "error": f"記録が無い ({', '.join(names)})"})
+            continue
+        if any(n in failed for n in present):
+            continue
+        oks = [units[n][1].get("ok_at") for n in present]
+        oks = [t for t in oks if isinstance(t, (int, float))]
+        host = units[present[0]][0]
+        if not oks:
+            alerts.append({"name": label, "kind": "backup", "endpoint": host, "severity": "warn",
+                           "error": "成功の記録がまだ無い"})
+            continue
+        age_h = (now - max(oks)) / 3600.0
+        if age_h >= max_h:
+            alerts.append({"name": label, "kind": "backup", "endpoint": host, "severity": "crit",
+                           "error": f"最後の成功から {age_h:.0f} 時間 ({_jst(max(oks))})",
+                           "detail": f"最後の成功から {age_h:.0f} 時間 ({_jst(max(oks))})"
+                                     f" — 上限 {max_h:.0f} 時間"})
+    return alerts
+
+
+def _backup_alerts() -> list[dict[str, Any]]:
+    now = time.monotonic()
+    with _backup_lock:
+        if now - _backup_cache["ts"] < _BACKUP_STATUS_TTL_S:
+            return list(_backup_cache["alerts"])
+    alerts: list[dict[str, Any]] = []
+    path = os.environ.get("PAPRIKA_FLOW_BACKUP_STATUS") or _BACKUP_STATUS_PATH_DEFAULT
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        alerts = _backup_judge(doc, time.time())
+    except FileNotFoundError:
+        pass   # 未配備
+    except Exception as e:  # noqa: BLE001 — 壊れた JSON も見えるようにする
+        alerts = [{"name": "backup-status", "kind": "backup", "endpoint": "nas",
+                   "severity": "warn", "error": f"{path} が読めない: {str(e)[:160]}"}]
+    with _backup_lock:
+        _backup_cache["ts"] = now
+        _backup_cache["alerts"] = alerts
+    return list(alerts)
+
+
 # ── GPU 死活 (= センサーが黙った GPU を赤ボックスに出す) ────────────────────
 # 2026-08-15: ai-gpu8 が Xid 119 (GSP timeout) で `GPU requires reset` に落ち、
 # **19 時間気付かれなかった**。 このとき UI の GPU カードは VRAM と Mem 帯域を
@@ -1919,7 +2043,7 @@ def _snapshot_uncached(req: Request) -> FlowSnapshot:
     infra_alerts = [InfraAlert(**a) for a in
                     (*_storage_alerts(), *_pve_alerts(), *_ramdisk_alerts(),
                      *_tank_ramdisk_alerts(nodes), *_faiss_alerts(),
-                     *_gc_runner_alerts(),
+                     *_gc_runner_alerts(), *_backup_alerts(),
                      *_submit_paused_alerts(req.app.state.db),
                      *_gpu_alerts(req.app.state.db))]
     return FlowSnapshot(canvas=canvas, nodes=nodes, edges=edges, infra_alerts=infra_alerts)

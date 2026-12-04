@@ -91,6 +91,7 @@ const resources = {
           "faiss-api": "FAISS 検索 API",
         },
         alert: {
+          backup: "バックアップ",
           faiss: "顔検索 (FAISS)",
           gpu_sensor: "GPU センサー無応答",
           gc_runner: "Paprika GC",
@@ -965,6 +966,7 @@ const resources = {
           "faiss-api": "FAISS search API",
         },
         alert: {
+          backup: "Backup",
           faiss: "Face search (FAISS)",
           gpu_sensor: "GPU sensor not responding",
           gc_runner: "Paprika GC",

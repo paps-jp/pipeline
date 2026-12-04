@@ -36,6 +36,7 @@ import {
   IconClockExclamation,
   IconCpu,
   IconDatabase,
+  IconDatabaseExclamation,
   IconDatabaseImport,
   IconLink,
   IconList,
@@ -1823,9 +1824,11 @@ function GpuAlertBox({
               : IconAlertTriangleFilled
             : a.kind === "faiss"
               ? IconSearchOff
-              : a.kind === "gpu" || a.kind === "gc_runner"
-                ? IconCpu
-                : IconServerOff;
+              : a.kind === "backup"
+                ? IconDatabaseExclamation
+                : a.kind === "gpu" || a.kind === "gc_runner"
+                  ? IconCpu
+                  : IconServerOff;
           const head = full
             ? `${t("flow.alert.storage_tight", "ストレージ逼迫")} · ${a.name}`
             : a.kind === "faiss"
@@ -1834,7 +1837,9 @@ function GpuAlertBox({
                 ? `${t("flow.alert.gpu_sensor", "GPU センサー無応答")} · ${a.name}`
                 : a.kind === "gc_runner"
                   ? `${t("flow.alert.gc_runner", "Paprika GC")} · ${a.name}`
-                  : `${t("flow.alert.storage_down", "ストレージ停止")} · ${a.name}`;
+                  : a.kind === "backup"
+                    ? `${t("flow.alert.backup", "バックアップ")} · ${a.name}`
+                    : `${t("flow.alert.storage_down", "ストレージ停止")} · ${a.name}`;
           return (
             <div key={`infra-${a.name}`} style={{ fontSize: 12, lineHeight: 1.35 }}>
               <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 5 }}>
