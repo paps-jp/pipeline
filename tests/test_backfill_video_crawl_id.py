@@ -34,9 +34,17 @@ class _Cur:
 
     def execute(self, sql, params=()):
         self.db.sql.append((sql, tuple(params)))
-        if sql.startswith("SELECT v.id"):
+        if sql.startswith("SELECT id, page_url"):
             s, e = params
-            self._rows = [(v, c) for v, c in self.db.videos if s <= v < e]
+            self._rows = [(v, f"https://e.example/p/{v}") for v, _c in self.db.videos if s <= v < e]
+        elif sql.startswith("SELECT url_sha256"):
+            import hashlib
+            want = set(params)
+            self._rows = []
+            for v, c in self.db.videos:
+                h = hashlib.sha256(f"https://e.example/p/{v}".encode()).digest()
+                if c and h in want:
+                    self._rows.append((h, c))
         elif sql.startswith("SELECT VARIABLE_VALUE"):
             self._rows = [(self.db.hist.pop(0) if len(self.db.hist) > 1 else self.db.hist[0],)]
         elif sql.startswith("UPDATE"):
@@ -77,7 +85,9 @@ def test_find_reads_only_and_update_writes_found_rows_with_the_zero_guard(bf):
     zero, pairs = bf.find_chunk(_Cur(db), 0, 10)
     assert (zero, pairs) == (3, {1: 11, 3: 33})
     assert db.sql[0][0] == "SET SESSION TRANSACTION READ ONLY"
-    assert "url_sha256 = UNHEX(SHA2(v.page_url, 256))" in bf.FIND_SQL and "v.crawl_id = 0" in bf.FIND_SQL
+    assert "crawl_id = 0" in bf.VIDEO_SQL and not bf.VIDEO_SQL.startswith("UPDATE")
+    # MariaDB の UNHEX(SHA2('https://e.example/', 256)) と同じ値
+    assert bf.url_sha256("https://e.example/").hex() == __import__("hashlib").sha256(b"https://e.example/").hexdigest()
     assert bf.update_chunk(_Cur(db), pairs) == 2
     up = _updates(db)[0]
     assert up == ("UPDATE crawl_video SET crawl_id = CASE id WHEN 1 THEN 11 WHEN 3 THEN 33 END "
@@ -102,7 +112,7 @@ def test_apply_writes_by_chunk_waits_for_history_and_resumes_from_the_cursor(bf,
     _patch(bf, monkeypatch, db2)
     cur.write_text("40")
     assert bf.run(a, {}, sleep=slept.append)["written"] == 1
-    assert [p for s, p in db2.sql if s.startswith("SELECT v.id")] == [(40, 50)]
+    assert [p for s, p in db2.sql if s.startswith("SELECT id, page_url")] == [(40, 50)]
 
 
 def test_stop_mark_leaves_the_cursor(bf, monkeypatch, tmp_path):
