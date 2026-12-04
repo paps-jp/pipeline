@@ -299,6 +299,49 @@ def test_run_pass_links_only_in_index_link_mode_and_stays_busy_while_left(m, mon
     assert m.run_pass(state, None, deadline=time.time() + 5)[1]
 
 
+def test_link_index_faces_says_why_it_did_nothing(m, env):
+    """何もしないで戻るときも理由を返す (tick の記録に出す。2026-12-04 に 11-29 から 1 件も結んでいなかったのが
+    記録から分からなかった)。"""
+    fdb, state, _root, judged = env
+    fdb.clue = {(K, 1): m.STRONG, (K, 2): m.WEAK}
+    st = m.link_index_faces(state, None, {K: _ident(G=np.zeros((0, 4), dtype=np.float32))}, time.time() + 60)
+    assert st["nokeys"] == 1 and st["want"] == 0
+    st = m.link_index_faces(state, None, {K: _ident()}, time.time() - 1)       # 前の工程で時間が尽きていた
+    assert (st["want"], st["todo"], st["late"], st["left"], st["pages"]) == (2, 2, 1, 1, 0)
+    assert fdb.link == {} and judged == []
+
+
+def test_run_pass_records_time_per_step_and_modes(m, monkeypatch):
+    monkeypatch.setattr(m, "sync_labels", lambda state, db: {})
+    monkeypatch.setattr(m, "load_aliases", lambda state, db: {K: m.prepare_aliases(["ハナコ"])})
+    monkeypatch.setattr(m, "load_sitewide", lambda db: set())
+    monkeypatch.setattr(m, "_faiss", lambda state: ([], None))
+    monkeypatch.setattr(m, "match_new_faces", lambda state, db, idents, deadline:
+                        time.sleep(0.03) or {"new_faces": 0, "auto": 0, "review": 0})
+    monkeypatch.setattr(m, "sync_persons", lambda state, db, idents: {})
+    monkeypatch.setattr(m, "daily_eval", lambda state, db, idents: 0)
+    monkeypatch.setattr(m, "scan_text_hits", lambda state, db, aliases, deadline: {"scanned_to": 0})
+    monkeypatch.setattr(m, "consume_page_candidates", lambda state, db, aliases, idents, deadline: {"left": 0})
+    monkeypatch.setattr(m, "detect_sitewide", lambda state, db: {})
+    monkeypatch.setattr(m, "refresh_alias_stats", lambda state, db, aliases: 0)
+    monkeypatch.setattr(m, "scan_text_faces", lambda state, db, idents, deadline: {"sites_left": 0})
+    monkeypatch.setattr(m, "rescore_text_faces", lambda state, db, idents, deadline: {"faces": 0, "left": 0})
+
+    def boom(state, db, idents, deadline):
+        raise RuntimeError("x")
+    monkeypatch.setattr(m, "link_index_faces", boom)
+    state = {"auto_threshold": 0.6, "review_floor": 0.6, "text_floor": 0.2, "newface_batch": 100}
+    out, _busy = m.run_pass(state, None, deadline=time.time() + 5)
+    assert out["modes"] == "-"
+    steps = ("labels", "rescore", "seed", "newface", "person", "text", "index", "ingest", "sitewide", "link",
+             "textface", "retext", "aliasstat", "eval")
+    assert all(isinstance(out[f"ms_{s}"], int) for s in steps) and out["ms_newface"] >= 25
+    state.update(index_link_mode=True, sitewide_mode=True)
+    out, _busy = m.run_pass(state, None, deadline=time.time() + 5)
+    assert out["modes"] == "index_link_mode,sitewide_mode"
+    assert out["link_failed"] == 1                       # 失敗も数として記録に出る
+
+
 def test_index_link_mode_is_off_by_default(m, monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text("DB_PASS=x\nFAISS_EMBEDS_DIR=/tmp\n")
