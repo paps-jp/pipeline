@@ -687,6 +687,60 @@ def test_record_text_faces_routes_faces_to_the_identities_of_their_pages(m, monk
     assert st == {"faces": 3, "auto": 0, "review": 3}
 
 
+def test_link_video_faces_records_only_video_faces_not_linked_yet(m, monkeypatch):
+    """一致したページの動画の顔のうち、その相談者にまだ結んでいないものだけを書く (あとから crawl_id が埋まった動画、設計 §7.9)。"""
+    A, B = "a" * 32, "b" * 32
+    pages = {10: {A: 2}, 20: {A: 1, B: 1}, 30: {B: 2}}
+    seen = []
+
+    def q(db, sql, params=()):
+        seen.append(sql.split()[0:4])
+        if "FROM crawl_video" in sql:
+            assert sorted(params) == [10, 20, 30]
+            return [(100, 10), (101, 20), (102, 20), (103, 99)]
+        if "FROM identity_text_face" in sql:
+            return [(A, 100), (A, 101)]             # A には 100 と 101 を結んである
+        raise AssertionError(sql)
+    monkeypatch.setattr(m, "_q", q)
+    got = {}
+
+    def rec(state, db, idents, found, pg, st):
+        got.update(found=found, pages=pg)
+        st.update(faces=3, auto=1, review=2)
+    monkeypatch.setattr(m, "_record_text_faces", rec)
+    st = m.link_video_faces({}, None, {A: {}, B: {}}, pages)
+    assert got["found"] == {101: [20], 102: [20]}                # 100 は A だけのページで結び済み。103 は一致ページに無い
+    assert got["pages"] == {20: {A: 1, B: 1}}                    # 101 は B だけ・102 は A と B (相談者ごとには rec が分ける)
+    assert st == {"video_pages": 3, "video_faces": 4, "video_new": 2, "video_auto": 1, "video_review": 2}
+    assert m.link_video_faces({}, None, {}, {}) == {"video_pages": 0, "video_faces": 0, "video_new": 0}
+
+
+def test_scan_text_faces_rechecks_video_faces_every_interval(m, monkeypatch):
+    """サイトを読み終えていても、video_link_every_s ごとに一致ページの動画の顔を拾い直す。"""
+    A = "a" * 32
+    monkeypatch.setattr(m, "_exec", lambda db, sql, params=(): 0)
+
+    def q(db, sql, params=()):
+        if "FROM identity_text_page h" in sql:
+            return [(A, 10, "s1", 2)]
+        if "FROM identity_text_site" in sql:
+            return [("s1", m._pages_sig({10: {A: 2}}), 500, 1)]  # 読み終えたサイト
+        raise AssertionError(sql)
+    monkeypatch.setattr(m, "_q", q)
+    calls = []
+    monkeypatch.setattr(m, "link_video_faces", lambda state, db, idents, pages: calls.append(pages) or {"video_new": 1})
+    import numpy as np
+    idents = {A: {"paused": False, "G": np.zeros((1, 4)), "aliases": ["x"]}}
+    state = {"text_face_budget_s": 5, "text_face_batch": 1000, "video_link_every_s": 1800}
+    st = m.scan_text_faces(state, None, idents, deadline=__import__("time").time() + 5)
+    assert calls == [{10: {A: 2}}] and st["video_new"] == 1 and st["sites"] == 0
+    m.scan_text_faces(state, None, idents, deadline=__import__("time").time() + 5)
+    assert len(calls) == 1                                       # 間隔のうちは引かない
+    state["video_link_next"] = 0
+    m.scan_text_faces(state, None, idents, deadline=__import__("time").time() + 5)
+    assert len(calls) == 2
+
+
 def test_run_pass_stays_busy_while_text_face_scan_has_sites_left(m, monkeypatch):
     monkeypatch.setattr(m, "sync_labels", lambda state, db: {})
     monkeypatch.setattr(m, "load_aliases", lambda state, db: {})
