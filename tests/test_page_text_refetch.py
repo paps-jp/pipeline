@@ -8,6 +8,8 @@
   5. 1 サイト分の取り方: 同じサイトは間隔をあける・取れたページだけ書く物に入れる・続けて断られた数を数える
   6. 書きこみ: mode=1 は何も書かない (待ち行列も進めない)。mode=2 は image-pull と同じ書き先に書き、待ち行列から消す
   7. 1 日の上限に届いたら取りに行かない
+  8. ページの束 (§7.15): image-pull と同じ行に src・refetched_at を足し、fetched_at は元の取り込みの時刻 (UTC)。
+     1 回の取り直しごとに 1 つにまとめて渡す。mode=1 では作らない。書き先が無ければ止まる
 """
 
 from __future__ import annotations
@@ -299,3 +301,169 @@ def test_run_pass_does_nothing_when_the_daily_cap_is_reached(rm, monkeypatch):
           "connect": lambda state: D()}
     out = rm.run_pass(st, deadline=1e18)
     assert called == [] and out["daily_left"] == 0
+
+
+# ---- 8. ページの束 ----
+class _Writer:
+    def __init__(self):
+        self.calls = []
+
+    def write(self, lines, now):
+        self.calls.append(list(lines))
+
+    def take_stats(self):
+        return {"put": len(self.calls)}
+
+    def close(self, timeout_s=10.0):
+        self.closed = True
+
+
+def test_run_site_keeps_the_page_text_only_when_bundles_are_on(rm, store, pt):
+    resp = {"https://ex.test/1": (200, PAGE, "text/html; charset=shift_jis", None, "https://ex.test/1")}
+    st, _ = _state(rm, store, resp, pb_writer=_Writer())
+    res = rm.run_site(st, "ex", [(1, "https://ex.test/1", 0)], [], deadline=1e18)
+    (cid, site, text, assets), = res["pb"]
+    assert (cid, site, assets) == (1, "ex", ["https://cdn.test/a.jpg"])
+    assert text["title"] == "ハナコ 新作" and text["description"] == "説明" and set(text) == set(store.BUNDLE_FIELDS)
+    st2, _ = _state(rm, store, resp)                     # 束を書かないときは 6 欄を作らせない
+    assert rm.run_site(st2, "ex", [(1, "https://ex.test/1", 0)], [], deadline=1e18)["pb"] == []
+
+
+class _BundleDb(_Db):
+    def __init__(self, times, imgs):
+        super().__init__()
+        self.times = times
+        self.imgs = imgs
+
+    def answer(self, sql, params):
+        if sql.startswith("SELECT id, downloaded_at"):
+            return [(c, self.times[c], 9 * 3600) for c in params if c in self.times]
+        if sql.startswith("SELECT url_sha256, id FROM crawl_image"):
+            return [(h, self.imgs[h]) for h in params if h in self.imgs]
+        return super().answer(sql, params)
+
+
+def _pb_state(rm, store, **kw):
+    got = {}
+
+    class S:
+        BUNDLE_FIELDS = store.BUNDLE_FIELDS
+        page_image_ids = staticmethod(store.page_image_ids)
+        kw_image_ids = staticmethod(store.kw_image_ids)
+
+        def write_titles(self, db, titles, st):
+            pass
+
+        def write_candidates(self, state, db, cands, st):
+            pass
+
+        def page_kw_write(self, state, db, pages, st, img=None):
+            got["kw_img"] = img
+
+        def page_ng_write(self, state, pages, st):
+            pass
+    st = {"mode": 2, "store": S(), "retry_after_s": 60, "block_after": 20, "pb_writer": _Writer(), "pb_lines": [],
+          "page_bundle_time": "crawl"}
+    st.update(kw)
+    return st, got
+
+
+def test_write_site_makes_bundle_lines_with_the_original_ingest_time(rm, store):
+    from datetime import datetime
+    import hashlib
+    sha = hashlib.sha256(b"https://cdn.test/a.jpg").digest()
+    db = _BundleDb({1: datetime(2026, 7, 1, 18, 0, 5)}, {sha: 77})     # DB の時刻は UTC+9
+    text = {f: "" for f in store.BUNDLE_FIELDS}
+    text.update(title="ハナコ 新作", body="本文")
+    pb = [(1, "ex", text, ["https://cdn.test/a.jpg", "https://cdn.test/none.jpg"]), (2, "ex", dict(text), [])]
+    kw = [(1, "ex", [("ハナコ", 0, 1)], ["https://cdn.test/a.jpg"])]
+    st, got = _pb_state(rm, store)
+    res = _res(kw=kw, pb=pb)
+    rm.write_site(st, db, res)
+    assert got["kw_img"] == {sha: 77}                     # 画像の番号は語の索引と束で 1 度だけ引く
+    assert sum(1 for s, _p in db.sql if s.startswith("SELECT url_sha256")) == 1
+    l1, l2 = [json.loads(x) for x in st["pb_lines"]]
+    assert l1["crawl_id"] == 1 and l1["site"] == "ex" and l1["fetched_at"] == "2026-07-01T09:00:05Z"
+    assert l1["image_ids"] == [77] and l1["title"] == "ハナコ 新作" and l1["body"] == "本文"
+    assert l1["src"] == "refetch" and l1["refetched_at"].endswith("Z")
+    assert [k for k in l1][:3] == ["crawl_id", "site", "fetched_at"]
+    assert l2["fetched_at"] == l2["refetched_at"]         # 元の時刻が引けなければ取り直した時刻
+    assert res["st"]["bundle_pages"] == 2 and res["st"]["bundle_no_crawl_time"] == 1
+    assert st["pb_writer"].calls == []                    # PUT するのは run_pass の終わり
+
+
+def test_write_site_bundle_time_refetch_does_not_read_crawl(rm, store):
+    db = _BundleDb({1: None}, {})
+    text = {f: "x" for f in store.BUNDLE_FIELDS}
+    st, _ = _pb_state(rm, store, page_bundle_time="refetch")
+    rm.write_site(st, db, _res(pb=[(1, "ex", text, [])]))
+    assert not any(s.startswith("SELECT id, downloaded_at") for s, _p in db.sql)
+    line = json.loads(st["pb_lines"][0])
+    assert line["fetched_at"] == line["refetched_at"]
+
+
+def test_write_site_mode1_makes_no_bundle(rm, store):
+    st, _ = _pb_state(rm, store, mode=1)
+    db = _Db()
+    rm.write_site(st, db, _res(pb=[(1, "ex", {f: "x" for f in store.BUNDLE_FIELDS}, [])]))
+    assert st["pb_lines"] == [] and db.sql == []
+
+
+def test_bundle_flush_hands_one_pass_to_the_writer_and_clears(rm):
+    w = _Writer()
+    st = {"pb_writer": w, "pb_lines": [b"a\n", b"b\n"]}
+    rm.bundle_flush(st)
+    rm.bundle_flush(st)                                   # 空なら渡さない
+    assert w.calls == [[b"a\n", b"b\n"]] and st["pb_lines"] == []
+    st2 = {"pb_writer": None, "pb_lines": [b"a\n"]}
+    rm.bundle_flush(st2)
+    assert st2["pb_lines"] == []
+
+
+def test_run_pass_flushes_once_after_all_sites(rm, monkeypatch):
+    monkeypatch.setattr(rm, "seed_sites", lambda state, db: {})
+    monkeypatch.setattr(rm, "fill_queue", lambda state, db: {})
+    monkeypatch.setattr(rm, "fetched_today", lambda db: 0)
+    monkeypatch.setattr(rm, "_aliases", lambda state, db: [])
+    monkeypatch.setattr(rm, "_q", lambda db, sql, p=(): [("a",), ("b",)] if "FROM page_text_refetch_site" in sql
+                        else [(1, "u", 0)])
+    monkeypatch.setattr(rm, "run_site", lambda state, site, rows, aliases, deadline: {"site": site, "st": Counter(fetched=1)})
+
+    def fake_write(state, db, res):
+        state["pb_lines"].append(res["site"].encode())
+    monkeypatch.setattr(rm, "write_site", fake_write)
+
+    class D:
+        def close(self):
+            pass
+    w = _Writer()
+    st = {"seed_every_s": 3600, "seed_at": 1e18, "daily_max": 300, "sites_in_flight": 4, "per_site_batch": 50,
+          "connect": lambda state: D(), "pb_writer": w, "pb_lines": []}
+    out = rm.run_pass(st, deadline=1e18)
+    assert out["fetched"] == 2 and len(w.calls) == 1 and sorted(w.calls[0]) == [b"a", b"b"]
+
+
+def test_bundle_init_needs_an_endpoint_and_keys(rm, store, monkeypatch):
+    st = {"store": store}
+    rm.bundle_init(st, {"page_bundle_mode": 1}, {})
+    assert st["page_bundle_mode"] == 0 and st["pb_writer"] is None
+    made = {}
+
+    class FakeStore:
+        @staticmethod
+        def bundle_client(endpoint, access, secret, region, timeout_s):
+            made["client"] = (endpoint, region, timeout_s)
+            return "client"
+
+        class PageBundleWriter:
+            def __init__(self, client, bucket, prefix, limit, queue_max):
+                made["writer"] = (client, bucket, prefix, limit, queue_max)
+    st = {"store": FakeStore()}
+    env = {"PAGE_BUNDLE_ENDPOINT": "http://pinion.test:9000", "PAGE_BUNDLE_ACCESS_KEY": "a", "PAGE_BUNDLE_SECRET_KEY": "s"}
+    rm.bundle_init(st, {"page_bundle_mode": 1, "page_bundle_max_mb": 16}, env)
+    assert st["page_bundle_mode"] == 1 and st["pb_writer"] is not None and st["page_bundle_time"] == "crawl"
+    assert made["client"] == ("http://pinion.test:9000", "us-east-1", 30.0)
+    assert made["writer"] == ("client", "pages", "pages/", 16 << 20, 8)
+    st0 = {"store": FakeStore()}
+    rm.bundle_init(st0, {}, env)                          # 既定は止めておく
+    assert st0["page_bundle_mode"] == 0 and st0["pb_writer"] is None
