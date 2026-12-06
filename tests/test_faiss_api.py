@@ -46,7 +46,7 @@ def m():
 
 
 def _build_index(path: pathlib.Path, opq: bool = False):
-    """本番と同じ作り: IndexIDMap2(IndexIVFPQ)、内積。opq=True なら OPQ を前に付けた作り"""
+    """本番と同じ作り: IndexIDMap(IndexIVFPQ)、内積 (2026-12-06 までは IDMap2)。opq=True なら OPQ を前に付けた作り"""
     rng = np.random.default_rng(1)
     xb = rng.standard_normal((N, DIM)).astype("float32")
     faiss.normalize_L2(xb)
@@ -56,7 +56,7 @@ def _build_index(path: pathlib.Path, opq: bool = False):
         quantizer = faiss.IndexFlatIP(DIM)
         inner = faiss.IndexIVFPQ(quantizer, DIM, NLIST, 32, 8)
         inner.metric_type = faiss.METRIC_INNER_PRODUCT
-    index = faiss.IndexIDMap2(inner)
+    index = faiss.IndexIDMap(inner)
     index.train(xb[:12_000])
     index.add_with_ids(xb, np.arange(1_000_000, 1_000_000 + N).astype("int64"))
     faiss.write_index(index, str(path))
@@ -177,7 +177,7 @@ def test_falls_back_to_index_nprobe_when_per_call_is_unavailable(world, m):
 
 
 def test_params_builder_handles_pretransform(tmp_path, m):
-    """OPQ を前に付けた作り (IndexIDMap2(IndexPreTransform(IVFPQ))) でも、呼び出しごとの指定が効く"""
+    """OPQ を前に付けた作り (IndexIDMap(IndexPreTransform(IVFPQ))) でも、呼び出しごとの指定が効く"""
     _build_index(tmp_path / "opq.index", opq=True)
     (tmp_path / "version.json").write_text(json.dumps({"index_file": "opq.index", "finished_at": "v-opq"}))
     st = m.IndexState(str(tmp_path), str(tmp_path / "version.json"))
