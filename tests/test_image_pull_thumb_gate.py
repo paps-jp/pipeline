@@ -183,7 +183,8 @@ def test_gate_is_evaluated_once_per_tick_not_per_asset():
     """asset ごとに評価すると照会が数千回になる。"""
     assert SRC.count("_thumb_gate = _preview_active_cached(state)") == 1
     i = SRC.index("_thumb_gate = _preview_active_cached(state)")
-    j = SRC.index("asset_tasks.append({")
+    # fileno_dedup (2026-12-04) から task を _task に組んでから append する
+    j = min(SRC.index(s) for s in ("asset_tasks.append({", "asset_tasks.append(_task)") if s in SRC)
     assert i < j, "task 構築より前に 1 回だけ決めること"
 
 

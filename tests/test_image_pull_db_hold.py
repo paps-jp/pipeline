@@ -120,9 +120,11 @@ def test_every_hold_releases_in_finally():
 def test_released_connection_is_nulled_out():
     """返した後も db が残っていると、 後続の finally が二重返却する。"""
     body = _asset_fn()
-    for m in re.finditer(r"db_pool\.release\(db, broken=_db_broken\)\n(\s*)db = None", body):
-        pass
-    assert body.count("db_pool.release(db, broken=_db_broken)\n                db = None") == 2
+    # 2 つめの区間は raw_async (預けられなかったときの else) の中なので 1 段深い。
+    # 字下げは問わず、 返却の直後の行で db を消していることを見る。
+    pairs = re.findall(r"\n( *)db_pool\.release\(db, broken=_db_broken\)\n( *)db = None", body)
+    assert len(pairs) == 2
+    assert all(a == b for a, b in pairs), "release と db = None の字下げが違う (同じブロックに無い)"
 
 
 def test_broken_connection_is_not_reused_in_either_hold():
@@ -144,12 +146,13 @@ def test_non_db_failure_still_lands_in_the_outer_handler():
     """MinIO 送信が落ちても従来どおり dl_failed になること (挙動を変えない)。
 
     非 DB 区間を try の外に出してしまうと例外が別経路に出る。 outer except
-    より内側 = 同じインデント段に居ることで担保する。
+    より内側 = 同じインデント段に居ることで担保する。 raw_async (2026-12-04) で
+    その場の保存は 「預けられなかったとき」 の else の中に入ったので 12 スペースも認める。
     """
     body = _asset_fn()
     line = [x for x in body.split("\n") if "_put_raw_minio(" in x and "def " not in x][0]
-    assert len(line) - len(line.lstrip()) == 8, (
-        "非 DB 区間が outer try の内側 (8 スペース) に無い")
+    assert len(line) - len(line.lstrip()) in (8, 12), (
+        "非 DB 区間が outer try の内側 (8 スペース、 raw_async の else なら 12) に無い")
     assert "result[\"dl_failed\"] = 1" in body
 
 

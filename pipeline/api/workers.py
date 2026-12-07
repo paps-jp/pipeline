@@ -1135,8 +1135,13 @@ def claim(worker_id: str, body: ClaimRequest, request: Request) -> ClaimResponse
 def complete(worker_id: str, body: CompleteRequest, request: Request) -> None:
     _get_worker_or_404(request, worker_id)
     w = _get_workload_or_404(request, body.workload_slug)
+    # _qrepo は 1 回だけ作る。 secondary (MariaDB) が配線されていると、 _qrepo は呼ばれる
+    # たびに workloads を全件読んで queue の配線を作り直す。 pk ごとに作ると、 バッチ
+    # 50 件の完了 1 回で 50 回読み直すことになり、 2026-12-04 の本番の profile では
+    # 制御 API の CPU の 48% がこの読み直しだった (実際の DELETE は 7%)。
+    qrepo = _qrepo(request)
     for pk in body.pks:
-        _qrepo(request).complete(w.queue_table, pk)
+        qrepo.complete(w.queue_table, pk)
 
 
 @router.post("/{worker_id}/fail", status_code=status.HTTP_204_NO_CONTENT)
