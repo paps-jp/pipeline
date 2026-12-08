@@ -103,6 +103,10 @@ class FlowNode(BaseModel):
     pending: float | None = None
     capacity_warn: float | None = None
     fill_ratio: float | None = None
+    # tank 値の元になった測定の古さ (秒)。 yaml の stale_sql を宣言した tank だけ付く。
+    # 「満杯」 と 「測れていない」 を見分けるのに使う (metric_sql は stale 時に
+    # total を返して crit を強制するので、 値だけでは区別できない)。
+    metric_age_s: float | None = None
     # 件数以外の tank (= RAM ディスクの GB 等) の単位表記。 UI が値の後ろに付けるだけ。
     unit: str | None = None
     error: str | None = None
@@ -533,6 +537,12 @@ _TANK_RAMDISK_ALERTS = {"minio-image-ram": "image-ram:.47"}
 _TANK_WARN_PCT = 90.0
 _TANK_CRIT_PCT = 95.0
 _TANK_CRIT_OVER_WARN = _TANK_CRIT_PCT / _TANK_WARN_PCT
+# metric_sql が total に差し替わる古さ (flow_layout.yaml の `INTERVAL 5 MINUTE` と対)。
+# これを超えた tank の crit は 「満杯」 ではなく 「容量を測れていない」 。
+# 2026-12-08 に CT500 (.47) が stale な fstrim lock で 9 時間停止していたとき、
+# 赤ボックスは 「128.0G / 128.0G (100.0%) — tmpfs が逼迫しています」 と出し、
+# 止まっているものを満杯と読ませて原因の特定を遠回りさせた。
+_TANK_STALE_S = 300.0
 
 
 def _tank_ramdisk_alerts(nodes: list["FlowNode"]) -> list[dict[str, Any]]:
@@ -545,6 +555,20 @@ def _tank_ramdisk_alerts(nodes: list["FlowNode"]) -> list[dict[str, Any]]:
             continue
         warn_at = float(node.capacity_warn)
         used = float(node.pending)
+        age = node.metric_age_s
+        if age is not None and age >= _TANK_STALE_S:
+            # 値は metric_sql が差し替えた total なので使わない。 crit のまま
+            # (画像パイプラインが止まっている可能性が高い) 文言だけ原因に合わせる。
+            out.append({
+                "name": f"ramdisk:{node.id}",
+                "kind": "storage_full",
+                "endpoint": label,
+                "severity": "crit",
+                "error": f"容量の収集が {age / 60:.0f} 分止まっています",
+                "detail": (f"容量の収集が {age / 60:.0f} 分止まっています — "
+                           "満杯とは限りません。 MinIO / CT が停止している可能性があります"),
+            })
+            continue
         if used < warn_at:
             continue
         total = warn_at / warn_frac if warn_frac else 0.0
@@ -1850,6 +1874,8 @@ def _snapshot_uncached(req: Request) -> FlowSnapshot:
         # capacity_warn に固定値を書くと、 ディスクを拡張した時に嘘の分母になる。
         if n.get("kind") == "tank" and n.get("capacity_sql"):
             tank_sqls[f"__cap{n['id']}"] = n["capacity_sql"]
+        if n.get("kind") == "tank" and n.get("stale_sql"):
+            tank_sqls[f"__stale{n['id']}"] = n["stale_sql"]
     for i, e in enumerate(edges_raw):
         if e.get("metric_sql"):
             tank_sqls[f"__edge{i}"] = e["metric_sql"]
@@ -1946,6 +1972,10 @@ def _snapshot_uncached(req: Request) -> FlowSnapshot:
                     node.capacity_warn = cap
             if v is not None and node.capacity_warn:
                 node.fill_ratio = min(1.0, v / float(node.capacity_warn))
+            if n.get("stale_sql"):
+                age, age_err = tank_results.get(f"__stale{node.id}", (None, "no age"))
+                if age_err is None and age is not None:
+                    node.metric_age_s = float(age)
         nodes.append(node)
 
     # 3.5 「停滞しているか」= 上流バックログの増減 (2026-08-31)

@@ -118,3 +118,48 @@ def test_tank_alert_only_covers_declared_tanks():
     n = _node(999.0, 10.0)
     n.id = "minio-video-ram"
     assert flow._tank_ramdisk_alerts([n]) == []
+
+
+# ------------------------------------- 「測れていない」 を 「満杯」 と言わない --
+#
+# 2026-12-08: CT500 (.47) が stale な fstrim lock で 9 時間停止。 metric_sql は
+# 5 分 stale で total を返して crit を強制する設計なので赤ボックスは鳴ったが、
+# 文言が 「128.0G / 128.0G (100.0%) — tmpfs が逼迫しています」 で、
+# 止まっているものを満杯と読ませた。
+
+def _stale_alert(age_s: float | None, used: float = _TMPFS_G) -> dict | None:
+    n = _node(used, _TMPFS_G * (flow._TANK_WARN_PCT / 100.0))
+    n.metric_age_s = age_s
+    got = flow._tank_ramdisk_alerts([n])
+    return got[0] if got else None
+
+
+def test_stale_measurement_says_collection_stopped_not_full():
+    a = _stale_alert(9 * 3600.0)
+    assert a is not None and a["severity"] == "crit"
+    assert "収集が 540 分止まっています" in a["detail"], a["detail"]
+    assert "逼迫" not in a["detail"], a["detail"]
+
+
+def test_stale_alert_fires_even_if_value_looks_low():
+    """値は差し替え後の total が前提だが、 古ければ値に関係なく 「止まっている」 を出す。"""
+    a = _stale_alert(flow._TANK_STALE_S, used=1.0)
+    assert a is not None and "収集が" in a["detail"]
+
+
+def test_fresh_measurement_keeps_the_fill_wording():
+    a = _stale_alert(30.0, used=133.0)
+    assert a is not None and "逼迫" in a["detail"]
+    assert _stale_alert(30.0, used=10.0) is None
+
+
+def test_stale_threshold_matches_yaml_interval():
+    """metric_sql が total に切り替える古さと、 文言を切り替える古さを揃える。"""
+    src = _YAML.read_text(encoding="utf-8")
+    i = src.index("- id: minio-image-ram")
+    j = src.index("- id: ", i + 10)
+    block = src[i:j]
+    m = re.search(r"INTERVAL\s+(\d+)\s+MINUTE", block)
+    assert m, "minio-image-ram の metric_sql に stale 間隔が見つからない"
+    assert float(m.group(1)) * 60 == flow._TANK_STALE_S
+    assert "stale_sql:" in block, "stale_sql が無いと metric_age_s が付かず判別できない"

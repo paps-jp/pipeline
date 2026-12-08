@@ -321,6 +321,11 @@ nodes:
   # spill の 14G 手前で警告が鳴っていた)。 flow.py の _TANK_WARN_PCT と対。
   capacity_sql: SELECT ROUND(total_bytes*0.9/1073741824,1) FROM storage_capacity
     WHERE name='image-ram-47'
+  # 測定の古さ (秒)。 metric_sql は 5 分 stale で total を返して crit を強制するので、
+  # 値だけでは 「満杯」 と 「CT/MinIO 停止で測れていない」 を見分けられない
+  # (2026-12-08 に停止を 「逼迫」 と表示した)。 flow.py の _TANK_STALE_S と対。
+  stale_sql: SELECT TIMESTAMPDIFF(SECOND, updated_at, NOW()) FROM storage_capacity
+    WHERE name='image-ram-47'
   capacity_warn: 80
 - id: minio-video-ram
   kind: tank
