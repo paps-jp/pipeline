@@ -240,3 +240,41 @@ def test_small_backlog_still_ramps_by_one(sup, monkeypatch, state):
     plan, diag = _tick(sup, monkeypatch, state, 3, 11, 1200)
     assert diag[HASH]["state"] == "responsive"
     assert plan[HASH] == 4
+
+
+# ---- 5. saturated の追認ラチェット (2026-12-10) ----------------------------
+
+def _tick_shrunk(sup, monkeypatch, state, old_active, active, tp_old, tp_now, backlog):
+    """slope 窓より前は old_active 台、 今は active 台 (= 外から削られた) の 1 tick。"""
+    t0 = time.monotonic() - 400.0
+    state.setdefault("goodput_history", {})[HASH] = [(t0, old_active, tp_old, backlog)]
+    state["goodput_history"][VFE] = [(t0, 11, 82.0, 3477)]
+    monkeypatch.setattr(sup, "_goodput_agent_census", lambda *a, **k: {
+        "hosts": {}, "per_host": {}, "per_slug": {HASH: active, VFE: 11}})
+    monkeypatch.setattr(sup, "_goodput_fetch_throughput",
+                        lambda *a, **k: ({HASH: tp_now, VFE: 82.0}, False))
+    monkeypatch.setattr(sup, "_goodput_adopt_existing_filters", lambda *a, **k: 0)
+    r = sup._goodput_allocator_run(state, _workloads(backlog), _RAW, [], [])
+    return r["plan"], r["diagnostics"]
+
+
+def test_starving_saturated_does_not_ratify_external_shrink(sup, monkeypatch, state):
+    """飢餓中に他系統が 17→8 台に削っても、 直前の計画 20 を下げない。"""
+    state["goodput_last_plan"] = {HASH: 20}
+    plan, diag = _tick_shrunk(sup, monkeypatch, state, 17, 8, 22110.0, 23040.0, 1484393)
+    assert diag[HASH]["state"] == "saturated"
+    assert plan[HASH] == 20
+
+
+def test_starving_saturated_without_history_keeps_active(sup, monkeypatch, state):
+    plan, diag = _tick_shrunk(sup, monkeypatch, state, 17, 8, 22110.0, 23040.0, 1484393)
+    assert diag[HASH]["state"] == "saturated"
+    assert plan[HASH] == 8
+
+
+def test_saturated_below_starve_still_follows_active(sup, monkeypatch, state):
+    """飢餓でなければ従来どおり現状 (active) で止める。"""
+    state["goodput_last_plan"] = {HASH: 20}
+    plan, diag = _tick_shrunk(sup, monkeypatch, state, 17, 8, 22110.0, 23040.0, 3000)
+    assert diag[HASH]["state"] == "saturated"
+    assert plan[HASH] == 8
